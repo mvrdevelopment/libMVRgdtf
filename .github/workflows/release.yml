@@ -1,43 +1,56 @@
 # Important information: https://intuit.github.io/auto/docs/build-platforms/github-actions
+#
+# Releases the branch chosen in "Use workflow from" (master, beta or alpha):
+#   master -> stable version, dist-tag latest; beta/alpha -> prerelease, dist-tag beta/alpha.
+# Feature branches: use "Release feature prerelease" or "Release canary".
 
-name: Release on NPM
+name: "Release on NPM (Use workflow from: master / beta / alpha)"
+run-name: "Release ${{ github.ref_name }}${{ inputs.dry_run && ' (dry run)' || '' }}"
 
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: 'Branch to release from'
-        required: true
-        default: 'master'
-        type: choice
-        options:
-          - master
-          - beta
-          - alpha
       dry_run:
         description: 'Dry run (no publish)'
         required: false
-        default: false
+        default: true
         type: boolean
+
+# Real releases of this repository run one at a time; dry runs never wait for them.
+concurrency:
+  group: ${{ inputs.dry_run && format('release-dry-run-{0}', github.run_id) || 'release' }}
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-22.04
     steps:
+      - name: Check branch
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          case "$BRANCH" in
+            master|beta|alpha) echo "Releasing $BRANCH" ;;
+            *)
+              echo "::error::'Use workflow from' must be master, beta or alpha (got '$BRANCH'). For other branches use 'Release feature prerelease' or 'Release canary'."
+              exit 1 ;;
+          esac
+
       - name: Checkout repository under ./libMvrGdtf
         uses: actions/checkout@v5
         with:
           path: libMvrGdtf
-          ref: ${{ inputs.ref }}
           fetch-depth: 0
           fetch-tags: true
           token: ${{ secrets.ADMIN_TOKEN }}
 
       - name: Set up branch tracking
         working-directory: libMvrGdtf
+        env:
+          BRANCH: ${{ github.ref_name }}
         run: |
-          git checkout ${{ inputs.ref }}
-          git branch --set-upstream-to=origin/${{ inputs.ref }} ${{ inputs.ref }}
+          git checkout "$BRANCH"
+          git branch --set-upstream-to="origin/$BRANCH" "$BRANCH"
           git pull --ff-only
           echo "=== branch ==="
           git branch --show-current
@@ -58,23 +71,47 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
         working-directory: libMvrGdtf
         run: |
+          set -o pipefail
           npm ci
           git config user.email "auto-release-bot@mvrdevelopment.com"
           git config user.name "Auto release bot"
 
-          # auto's env-ci reads the branch from GITHUB_REF. On a
-          # workflow_dispatch GITHUB_REF is always the branch the workflow was
-          # launched from (master), NOT the ref we checked out. Writing it to
-          # $GITHUB_ENV in a prior step does NOT override the runner's built-in
-          # GITHUB_REF, so we export it inline here, right before calling auto.
-          export GITHUB_REF="refs/heads/${{ inputs.ref }}"
-          export GITHUB_REF_NAME="${{ inputs.ref }}"
+          # auto's env-ci reads the branch from GITHUB_REF. It is already the launched branch; it is set
+          # explicitly so that the branch auto sees is always the branch that was checked out above.
+          export GITHUB_REF="refs/heads/$BRANCH"
+          export GITHUB_REF_NAME="$BRANCH"
           echo "Using GITHUB_REF=$GITHUB_REF"
 
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            npx auto shipit --dry-run -vv
+          if [ "$DRY_RUN" = "true" ]; then
+            npx auto shipit --dry-run -vv 2>&1 | tee ../auto.log
           else
-            npx auto shipit -vv
+            npx auto shipit -vv 2>&1 | tee ../auto.log
           fi
+
+      - name: Job summary
+        if: ${{ always() }}
+        working-directory: libMvrGdtf
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "### Release on NPM: \`$BRANCH\`"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Branch | \`$BRANCH\` |"
+            echo "| Commit | \`$(git rev-parse HEAD 2>/dev/null || echo unknown)\` |"
+            echo "| Dry run | $DRY_RUN |"
+            echo "| Dist-tag | \`$(case "$BRANCH" in master) echo latest ;; *) echo "$BRANCH" ;; esac)\` |"
+            echo "| Tags on HEAD | \`$(git tag --points-at HEAD 2>/dev/null | tr '\n' ' ')\` |"
+            echo ""
+            echo "auto output:"
+            echo '```'
+            grep -E "Calculated version bump|Would have published|Published|Created GitHub release|No version published|Skipping" ../auto.log 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' || echo "(no auto output)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

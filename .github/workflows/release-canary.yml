@@ -1,0 +1,92 @@
+# Publishes a quick test build <next>-canary.<run number> with dist-tag canary
+# (e.g. 9.0.18-canary.42 -> npm install @mvrdevelopment/lib-gdtf-linux@canary).
+# No git tag, no GitHub release, no commit. Only the last 3 canary versions are kept.
+# Launch it from master ("Use workflow from: master"): the build steps always come from the launched branch,
+# the library code from the "source" input.
+
+name: "Release canary (Use workflow from: master)"
+run-name: "Canary from ${{ inputs.source }}${{ inputs.dry_run && ' (dry run)' || '' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'Branch name, or a pull request number (e.g. 191)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run (no publish, no cleanup)'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ${{ inputs.dry_run && format('release-dry-run-{0}', github.run_id) || 'release' }}
+  cancel-in-progress: false
+
+jobs:
+  release-canary:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Resolve source
+        id: source
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          if [[ "$SOURCE" =~ ^[0-9]+$ ]]; then
+            echo "ref=refs/pull/$SOURCE/head" >> "$GITHUB_OUTPUT"
+            echo "Pull request #$SOURCE"
+          else
+            git check-ref-format --branch "$SOURCE" >/dev/null || { echo "::error::Invalid branch name '$SOURCE'"; exit 1; }
+            echo "ref=$SOURCE" >> "$GITHUB_OUTPUT"
+            echo "Branch $SOURCE"
+          fi
+
+      - name: Checkout CI files (launched branch)
+        uses: actions/checkout@v5
+        with:
+          path: ci
+
+      - name: Checkout library code (${{ inputs.source }}) under ./libMvrGdtf
+        uses: actions/checkout@v5
+        with:
+          path: libMvrGdtf
+          ref: ${{ steps.source.outputs.ref }}
+
+      - name: Use the CI files of the launched branch
+        run: |
+          rm -rf libMvrGdtf/.github
+          cp -r ci/.github libMvrGdtf/.github
+
+      - name: Use Node.js 20.x
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          registry-url: https://npm.pkg.github.com/
+          scope: '@mvrdevelopment'
+
+      - name: Build
+        uses: ./libMvrGdtf/.github/actions/build-lib
+
+      - name: Publish canary
+        working-directory: libMvrGdtf
+        env:
+          KIND: canary
+          RUN_NUMBER: ${{ github.run_number }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SOURCE: ${{ inputs.source }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Source: \`$SOURCE\`" >> "$GITHUB_STEP_SUMMARY"
+          bash .github/scripts/prerelease.sh
+
+      # Keeps the 3 newest canary versions; never touches other versions.
+      - name: Delete old canary versions
+        if: ${{ !inputs.dry_run }}
+        continue-on-error: true
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: lib-gdtf-linux
+          package-type: npm
+          min-versions-to-keep: 3
+          ignore-versions: '^(?!.*-canary\.).*$'
