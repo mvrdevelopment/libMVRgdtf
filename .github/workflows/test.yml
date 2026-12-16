@@ -5,7 +5,9 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Same runner as release.yml. ubuntu-latest has a Boost without asio::deadline_timer / address_v4::to_ulong,
+    # which src/mvrxchange uses.
+    runs-on: ubuntu-22.04
     steps:
       - name: libMVRGdtf - checkout repository
         uses: actions/checkout@v5
